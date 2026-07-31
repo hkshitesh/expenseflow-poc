@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from fastapi import FastAPI
 
 from app.db import init_db
-from app.routes import router
+from app.routes import reports_router, router
 
 
 @asynccontextmanager
@@ -29,3 +29,4 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(router)
+app.include_router(reports_router)

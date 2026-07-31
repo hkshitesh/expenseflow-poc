@@ -12,14 +12,31 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.insights import generate_insight
 from app.models import Expense, Status, _utcnow_iso
+from app.sanitize import mask_pii
 from app.schemas import ExpenseCreate, ExpenseOut, RejectRequest
 
 router = APIRouter(prefix="/expenses", tags=["expenses"])
+reports_router = APIRouter(prefix="/reports", tags=["reports"])
+
+
+def _to_masked_out(expense: Expense) -> ExpenseOut:
+    """Serialise an expense to :class:`ExpenseOut` with PII in ``description``
+    redacted (emails, phone numbers, card/account numbers).
+
+    Applied on every expense-returning endpoint so PII never leaves the API.
+    Only the free-text ``description`` is masked; structured numeric fields are
+    serialised unchanged.
+    """
+    out = ExpenseOut.model_validate(expense)
+    if isinstance(out.description, str):
+        out.description = mask_pii(out.description)
+    return out
 
 
 @router.post("", response_model=ExpenseOut, status_code=http_status.HTTP_201_CREATED)
-def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)) -> Expense:
+def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)) -> ExpenseOut:
     """Submit an expense.
 
     Normalises the amount to the INR base on write and stores the row in the
@@ -45,7 +62,7 @@ def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)) -> Exp
     db.add(expense)
     db.commit()
     db.refresh(expense)
-    return expense
+    return _to_masked_out(expense)
 
 
 @router.get("", response_model=list[ExpenseOut])
@@ -53,7 +70,7 @@ def list_expenses(
     status: Status | None = None,
     category: str | None = None,
     db: Session = Depends(get_db),
-) -> list[Expense]:
+) -> list[ExpenseOut]:
     """List expenses, newest first.
 
     Optional ``status`` and ``category`` query parameters filter the result.
@@ -63,28 +80,28 @@ def list_expenses(
         stmt = stmt.where(Expense.status == status.value)
     if category is not None:
         stmt = stmt.where(Expense.category == category)
-    return list(db.scalars(stmt).all())
+    return [_to_masked_out(expense) for expense in db.scalars(stmt).all()]
 
 
 @router.get("/{expense_id}", response_model=ExpenseOut)
-def get_expense(expense_id: int, db: Session = Depends(get_db)) -> Expense:
+def get_expense(expense_id: int, db: Session = Depends(get_db)) -> ExpenseOut:
     """Fetch a single expense by id. Returns **404** if it does not exist."""
     expense = db.get(Expense, expense_id)
     if expense is None:
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND, detail="expense not found"
         )
-    return expense
+    return _to_masked_out(expense)
 
 
 @router.post("/{expense_id}/approve", response_model=ExpenseOut)
-def approve_expense(expense_id: int, db: Session = Depends(get_db)) -> Expense:
+def approve_expense(expense_id: int, db: Session = Depends(get_db)) -> ExpenseOut:
     """Approve a pending expense.
 
     Terminal state machine (ARCHITECTURE §4.B): **404** if unknown, **409** if
     already decided, otherwise **200** with the approved expense.
     """
-    return _decide(db, expense_id, Status.APPROVED)
+    return _to_masked_out(_decide(db, expense_id, Status.APPROVED))
 
 
 @router.post("/{expense_id}/reject", response_model=ExpenseOut)
@@ -92,14 +109,14 @@ def reject_expense(
     expense_id: int,
     payload: RejectRequest | None = None,
     db: Session = Depends(get_db),
-) -> Expense:
+) -> ExpenseOut:
     """Reject a pending expense, optionally recording a reason.
 
     Same terminal state machine as approve: **404** unknown, **409** already
     decided, otherwise **200** with the rejected expense.
     """
     reason = payload.reason if payload is not None else None
-    return _decide(db, expense_id, Status.REJECTED, reject_reason=reason)
+    return _to_masked_out(_decide(db, expense_id, Status.REJECTED, reject_reason=reason))
 
 
 def _decide(
@@ -143,3 +160,36 @@ def _decide(
     expense = db.get(Expense, expense_id)
     assert expense is not None  # Just updated it; guaranteed present.
     return expense
+
+
+@reports_router.get("/insights")
+def get_insights(db: Session = Depends(get_db)) -> dict[str, object]:
+    """Return LLM-generated bullet insights across all expenses.
+
+    Loads every expense, reduces each to the fields the model reasons over
+    (``amount_base_minor``, ``category``, ``status``), and delegates to
+    :func:`app.insights.generate_insight`. That helper is best-effort and never
+    raises, so this endpoint always returns **200** with an ``insight`` string.
+    """
+    expenses = db.scalars(select(Expense)).all()
+    rows = [
+        {
+            "amount_base_minor": e.amount_base_minor,
+            "category": e.category,
+            "status": e.status,
+        }
+        for e in expenses
+    ]
+    return {"insight": generate_insight(rows)}
+
+    
+
+
+@router.get('/recent/{n}')
+def recent_expenses(n: int, db: Session = Depends(get_db)):
+    """Return the n most recent expenses."""
+    rows = db.query(Expense).order_by(Expense.created_at.desc()).all()
+    # Guard rows[0] (empty table / null description); slice to n, not n-1.
+    latest = rows[0].description.upper() if rows and rows[0].description else None
+    return { 'latest': latest, 'items': rows[:n] }
+

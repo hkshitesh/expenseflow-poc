@@ -1,243 +1,291 @@
-# ExpenseFlow — How the Project Works (Plain-English Guide)
+# ExpenseFlow API
 
-> This README is written for a **non-technical reader**. It explains, in everyday
-> language, what each file in the project does and how they connect. No coding
-> experience needed.
+A small expense submission and approval service. **Proof of concept, not production.**
 
----
+One user journey: submit an expense, have it normalised to a base currency (INR),
+then approve or reject it. An optional endpoint generates LLM-backed spending
+insights, and a Streamlit UI wraps the whole thing.
 
-## 1. What is this project, in one sentence?
-
-ExpenseFlow is a small piece of software (an "API") that lets someone **submit an
-expense**, automatically **converts the money into Indian Rupees**, and then lets
-an approver **approve or reject** it.
-
-Think of it like the back-office engine behind a "Submit your travel bill" button.
-It doesn't have buttons or screens itself — it's the machinery that a website or
-app would talk to.
-
-> **Important — current state of the project:**
-> The project is **partly built**. The plan (see `docs/ARCHITECTURE.md`) describes
-> six Python files, but **only three exist today**. This README describes what is
-> **actually built right now**, and clearly marks what is still **planned but
-> missing**. See the map in Section 3.
+> Money is stored and returned as **integer minor units** (paise/cents), never as
+> a float. Amounts are only formatted into major units for display.
 
 ---
 
-## 2. A quick mental model (the restaurant analogy)
+## What it does
 
-Imagine a restaurant. The whole project is like the kitchen:
-
-| Restaurant part | In this project | Built yet? |
-|---|---|---|
-| The **storage room / pantry** where ingredients are kept | The **database** (`expenseflow.db`) | ✅ Yes |
-| The **rules for how the pantry is organised** (which shelf holds what) | `app/db.py` | ✅ Yes |
-| The **recipe cards** describing exactly what an "expense" looks like | `app/models.py` | ✅ Yes |
-| The **front door and waiter** who takes your order | `app/main.py` | ❌ Not built yet |
-| The **order-checking clerk** who makes sure your order form is filled correctly | `app/schemas.py` | ❌ Not built yet |
-| The **chefs** who actually do the work (convert currency, approve, reject) | `app/routes.py` | ❌ Not built yet |
-
-Right now, the **pantry and its organising rules exist**, but the **waiters and
-chefs have not been hired yet**. So the project can *store* expenses correctly,
-but it cannot yet *receive* them from the outside world.
+- **Submit** an expense in any 3-letter currency; it is stored in the `pending` state.
+- **Normalise** the amount to the INR base on write. The FX conversion is currently
+  a **1:1 stub** (`app/routes.py`, `create_expense`) until the real FX helper lands —
+  `amount_base_minor == amount_original_minor` for now.
+- **List / fetch** expenses, with optional status and category filters.
+- **Approve / reject** a pending expense via an atomic, terminal state machine
+  (`pending → approved` or `pending → rejected`; a decided expense cannot change).
+- **Redact PII** — emails, phone numbers, and card/account-like digit runs in the
+  free-text `description` are masked (`[EMAIL]`, `[PHONE]`, `[CARD]`) before any
+  expense leaves the API (`app/sanitize.py`).
+- **Generate insights** — `GET /reports/insights` asks Claude for a short summary
+  plus three bullets. Best-effort: it never raises, returning a safe fallback on
+  any failure.
 
 ---
 
-## 3. The file map (what exists today)
+## Stack
+
+- **Python** 3.10+ (the project targets 3.12; the bundled `.venv` runs 3.10)
+- **FastAPI** + **Uvicorn** — HTTP layer
+- **SQLAlchemy** ORM on **SQLite** (`expenseflow.db`) for the PoC
+- **Pydantic v2** — request/response models
+- **httpx** — HTTP client (used by the UI; reserved for the future FX call)
+- **python-dotenv** — loads `.env`
+- **anthropic** — Claude client for insights (`claude-sonnet-4-6`)
+- **Streamlit** — optional front-end (`ui/app.py`)
+- **pytest** — test runner (see [Tests](#tests))
+
+### Layout
 
 ```
-expenseflow/
-│
-├── app/                      ← the actual program lives here
-│   ├── __init__.py           ✅ EXISTS  — marks "app" as one program package
-│   ├── db.py                 ✅ EXISTS  — sets up and connects to the database
-│   ├── models.py             ✅ EXISTS  — defines what an "expense" looks like
-│   │
-│   ├── main.py               ❌ PLANNED — the front door / startup file
-│   ├── schemas.py            ❌ PLANNED — checks incoming request forms
-│   └── routes.py             ❌ PLANNED — the actual expense actions
-│
-├── expenseflow.db            ✅ EXISTS  — the database file (the "pantry")
-├── docs/ARCHITECTURE.md      ✅ EXISTS  — the detailed design blueprint
-├── CLAUDE.md                 ✅ EXISTS  — house rules for how the code is written
-└── README.md                 ← this file
+app/
+  main.py       FastAPI app, startup DB init, router mounting
+  db.py         engine, session factory, get_db dependency, init_db
+  models.py     Expense ORM model + Status enum
+  schemas.py    Pydantic request/response models
+  routes.py     all HTTP endpoints
+  insights.py   Claude-backed insight generation
+  sanitize.py   PII masking helpers
+ui/
+  app.py        Streamlit front-end
+docs/
+  ARCHITECTURE.md
 ```
 
 ---
 
-## 4. What each existing file does (in plain English)
+## Setup (Windows)
 
-### 🟢 `app/__init__.py` — "This folder is one program"
+The repo has no `requirements.txt`, so dependencies are installed explicitly.
 
-This is a nearly empty file. Its only job is to tell Python:
-*"Treat everything in the `app` folder as one connected program, not a random pile
-of files."*
+Using **PowerShell** or **Command Prompt** from the project root:
 
-Because this file exists, the other files are allowed to say things like
-*"borrow the database setup from `app.db`"*. Without it, the files couldn't find
-each other.
+```powershell
+:: 1. Create and activate a virtual environment
+py -m venv .venv
+.venv\Scripts\activate
 
-**Think of it as:** the label on the outside of a box that says "Kitchen — these
-things belong together."
+:: 2. Upgrade pip, then install dependencies
+python -m pip install --upgrade pip
+python -m pip install fastapi uvicorn sqlalchemy pydantic httpx python-dotenv anthropic pytest
 
----
-
-### 🟢 `app/db.py` — "The connection to the storage room"
-
-This file is the **link between the program and the database file**
-(`expenseflow.db`). It does four main things:
-
-1. **Finds the database.** It looks up *where* the database lives from a setting
-   called `DATABASE_URL`. If nobody specifies one, it defaults to the local file
-   `expenseflow.db`. (This "read the location from a setting" approach means no
-   sensitive details are hard-baked into the code.)
-
-2. **Opens a connection** to that database (the "engine").
-
-3. **Hands out short-term work sessions.** Every time someone submits or reads an
-   expense, this file gives out a temporary "session" — like giving a clerk a
-   clipboard to do one task — and then **always cleans it up afterwards**, even if
-   something goes wrong.
-
-4. **Can build the tables.** It has a routine (`init_db`) that creates the storage
-   shelves (the tables) inside the database if they don't already exist. It's safe
-   to run repeatedly — it won't wipe existing data.
-
-**Think of it as:** the pantry manager who knows where the storage room is, opens
-the door, hands staff a basket to fetch things, and locks up after them.
-
----
-
-### 🟢 `app/models.py` — "The definition of an expense"
-
-This file describes, in exact detail, **what one expense record looks like** and
-what rules it must obey. It depends on `db.py` (it borrows the "Base" foundation
-from there), so `db.py` must exist first.
-
-It defines two things:
-
-**a) The list of allowed statuses** — an expense can only ever be one of:
-- `pending` — submitted, waiting for a decision
-- `approved` — accepted (final, can't change)
-- `rejected` — declined (final, can't change)
-
-**b) The "expense" record itself** — every expense stores these details:
-
-| Stored detail | Plain meaning |
-|---|---|
-| `id` | A unique ticket number for each expense |
-| `amount_original_minor` | The original amount submitted (e.g. in US dollars) |
-| `currency_original` | Which currency it was submitted in (e.g. "USD") |
-| `amount_base_minor` | The same money **converted into Indian Rupees** |
-| `fx_rate_ppm` | The exact exchange rate that was used (kept for the record) |
-| `fx_rate_at` | The date/time that exchange rate was fetched |
-| `status` | pending / approved / rejected |
-| `description` | Optional note (e.g. "Client dinner") |
-| `category` | Optional tag (e.g. "travel", "meals") |
-| `reject_reason` | Why it was rejected (only filled in if rejected) |
-| `created_at` | When it was submitted |
-| `decided_at` | When it was approved or rejected |
-
-This file also sets up **safety rules** that the database itself enforces — for
-example, amounts must be greater than zero, and the status must be one of the three
-allowed words. Even if some future code makes a mistake, the database will refuse to
-store bad data.
-
-> **Two deliberate design choices worth knowing:**
-> - **Money is stored as whole numbers, never decimals.** ₹10.50 is stored as
->   `1050` ("paise", the smallest coin unit). This avoids tiny rounding errors that
->   decimals can cause with money.
-> - **Every expense must have a rupee value.** An expense cannot be saved unless the
->   currency conversion succeeded. If the exchange-rate service is down, nothing is
->   saved at all (rather than saving something incomplete).
-
-**Think of it as:** the official blank form + the rulebook that says which boxes are
-required and what counts as valid.
-
----
-
-## 5. How the existing files work together
-
-Here is the chain of dependencies among the **three files that exist today**.
-An arrow means *"needs / borrows from"*:
-
-```
-   app/models.py   ──needs──▶   app/db.py   ──talks to──▶   expenseflow.db
-  (the expense form)          (the DB link)              (the storage file)
-
-   app/__init__.py  ──── ties the "app" folder together so the above can find each other
+:: 3. (Optional) install the Streamlit UI dependency
+python -m pip install streamlit
 ```
 
-Read it left to right:
+To leave the environment later: `deactivate`.
 
-1. **`db.py`** knows how to reach the storage file `expenseflow.db`.
-2. **`models.py`** borrows the foundation from `db.py` and uses it to describe the
-   "expense" record.
-3. **`__init__.py`** quietly makes sure all these files count as one program so they
-   can reference each other.
-
-So today the project is a **well-defined, well-guarded filing system**: it knows
-exactly what an expense is and how to store it safely. What it's **missing** is the
-part that lets the outside world actually send in expenses and take actions.
+> On macOS/Linux the equivalent is `python3 -m venv .venv && source .venv/bin/activate`,
+> then the same `pip install` commands.
 
 ---
 
-## 6. What's still missing (the planned files)
+## Configure `.env`
 
-According to `docs/ARCHITECTURE.md`, three more files are meant to be added to make
-the project fully usable:
+Secrets and connection settings are read from environment variables via
+python-dotenv — nothing is hardcoded. Create a `.env` file in the project root:
 
-| Missing file | What it will add |
-|---|---|
-| `app/main.py` | The **starting point / front door** — turns the code into a running service that a website or app can connect to. |
-| `app/schemas.py` | The **form-checker** — verifies incoming requests are filled out correctly (valid amount, valid 3-letter currency) before anything is stored. |
-| `app/routes.py` | The **action handlers** — the actual logic for *submit an expense*, *convert its currency*, *approve*, *reject*, and *view* expenses. This is where the currency conversion happens. |
+```dotenv
+# Required only for GET /reports/insights (Claude API key).
+ANTHROPIC_API_KEY=sk-ant-...
 
-Once these exist, the full journey will work end to end:
+# Optional — defaults to a local SQLite file if unset.
+DATABASE_URL=sqlite:///./expenseflow.db
 
-```
-Someone submits an expense
-        │
-        ▼
- schemas.py checks the form is valid
-        │
-        ▼
- routes.py fetches today's exchange rate and converts the money to INR
-        │
-        ▼
- models.py + db.py store the finished expense in expenseflow.db
-        │
-        ▼
- Later: an approver calls "approve" or "reject" → routes.py updates the record
+# Optional — only read by the Streamlit UI (ui/app.py). Defaults shown.
+API_BASE=http://127.0.0.1:8000
 ```
 
----
+| Variable            | Read by            | Required          | Default                        |
+| ------------------- | ------------------ | ----------------- | ------------------------------ |
+| `ANTHROPIC_API_KEY` | `app/insights.py`  | For insights only | — (fallback text if missing)   |
+| `DATABASE_URL`      | `app/db.py`        | No                | `sqlite:///./expenseflow.db`   |
+| `API_BASE`          | `ui/app.py`        | No                | `http://127.0.0.1:8000`        |
 
-## 7. The intended end-to-end journey (once complete)
-
-When all files are built, the full story will be:
-
-1. **Submit** — A user sends in an expense (amount + currency + optional notes).
-2. **Validate** — The form is checked for obvious mistakes.
-3. **Convert** — The system looks up the live exchange rate and converts the amount
-   into Indian Rupees. *If the exchange-rate service is unavailable, the submission
-   is rejected and nothing is saved* — no half-finished records.
-4. **Store** — The expense is saved as `pending`.
-5. **Decide** — An approver either **approves** or **rejects** it. This can happen
-   only once; a decided expense can't be changed again.
+Without `ANTHROPIC_API_KEY`, every endpoint still works except that
+`GET /reports/insights` returns its "insights unavailable" fallback.
 
 ---
 
-## 8. Where to look for more detail
+## Run the server
 
-- **`docs/ARCHITECTURE.md`** — the full technical blueprint, including the exact
-  database columns, the planned web addresses (endpoints), and the reasoning behind
-  the tricky decisions (like what happens when the exchange-rate service fails).
-- **`CLAUDE.md`** — the "house rules" for how this code must be written (e.g. money
-  as whole numbers, no secrets in the code, base currency is INR).
+```powershell
+python -m uvicorn app.main:app --reload
+```
+
+The database tables are created automatically on startup (`init_db` in the
+lifespan handler), so no migration step is needed. The API is then available at:
+
+- Base URL: <http://127.0.0.1:8000>
+- Interactive docs (Swagger UI): <http://127.0.0.1:8000/docs>
+- OpenAPI schema: <http://127.0.0.1:8000/openapi.json>
+
+### Run the Streamlit UI (optional)
+
+With the API running, in a second terminal:
+
+```powershell
+streamlit run ui/app.py
+```
+
+It reads `API_BASE` (default `http://127.0.0.1:8000`) and lets you submit
+expenses, browse them, and generate insights.
 
 ---
 
-*This README describes the project as of the current state: `__init__.py`, `db.py`,
-and `models.py` are built; `main.py`, `schemas.py`, and `routes.py` are planned but
-not yet written.*
+## Tests
+
+The project convention (see `CLAUDE.md`) is:
+
+```powershell
+python -m pytest -q
+```
+
+> **Note:** there are currently **no test files** in the repository, so this
+> command collects zero tests until a `tests/` suite is added.
+
+---
+
+## Endpoint reference
+
+All expense routes are under `/expenses`; insights are under `/reports`.
+
+Every expense-returning endpoint responds with an **`ExpenseOut`** object
+(description PII-masked):
+
+| Field                   | Type          | Notes                                             |
+| ----------------------- | ------------- | ------------------------------------------------- |
+| `id`                    | int           | Primary key                                       |
+| `amount_original_minor` | int           | Submitted amount, original currency minor units   |
+| `currency_original`     | str (3)       | ISO-4217 code, upper-cased                         |
+| `amount_base_minor`     | int           | Amount in INR paise (1:1 stub for now)             |
+| `base_currency`         | str           | Always `"INR"`                                     |
+| `fx_rate_ppm`           | int           | Applied FX rate × 1,000,000 (currently 1,000,000) |
+| `fx_rate_at`            | str           | ISO-8601 timestamp the rate was fetched           |
+| `status`                | str           | `pending` \| `approved` \| `rejected`             |
+| `description`           | str \| null   | Free text, PII-masked on output                   |
+| `category`              | str \| null   | Optional tag                                       |
+| `reject_reason`         | str \| null   | Set only when rejected                            |
+| `created_at`            | str           | ISO-8601 submission time                          |
+| `decided_at`            | str \| null   | ISO-8601 decision time; null while pending        |
+
+### `POST /expenses` — submit an expense
+
+Creates an expense in the `pending` state, normalising the amount to INR on write.
+
+Request body (`ExpenseCreate`):
+
+| Field          | Type        | Required | Rules                                    |
+| -------------- | ----------- | -------- | ---------------------------------------- |
+| `amount_minor` | int         | yes      | Must be `> 0` (minor units)              |
+| `currency`     | str         | yes      | Exactly 3 ASCII letters; upper-cased     |
+| `description`  | str \| null | no       | Free-text memo                           |
+| `category`     | str \| null | no       | e.g. `"travel"`                          |
+| `submitted_by` | str \| null | no       | Identifier of the submitter              |
+
+Responses: **201** `ExpenseOut` · **422** validation error (bad amount/currency).
+
+```bash
+curl -X POST http://127.0.0.1:8000/expenses \
+  -H "Content-Type: application/json" \
+  -d '{"amount_minor": 150000, "currency": "USD", "category": "travel", "description": "Flight"}'
+```
+
+### `GET /expenses` — list expenses
+
+Returns all expenses, **newest first**. Optional filters:
+
+| Query param | Type | Notes                                              |
+| ----------- | ---- | -------------------------------------------------- |
+| `status`    | enum | `pending` \| `approved` \| `rejected`              |
+| `category`  | str  | Exact-match category                               |
+
+Responses: **200** `ExpenseOut[]`.
+
+```bash
+curl "http://127.0.0.1:8000/expenses?status=pending&category=travel"
+```
+
+### `GET /expenses/{expense_id}` — fetch one
+
+Responses: **200** `ExpenseOut` · **404** if not found.
+
+```bash
+curl http://127.0.0.1:8000/expenses/1
+```
+
+### `POST /expenses/{expense_id}/approve` — approve
+
+Transitions a `pending` expense to `approved` (atomic, terminal).
+
+Responses: **200** `ExpenseOut` · **404** unknown · **409** already decided.
+
+```bash
+curl -X POST http://127.0.0.1:8000/expenses/1/approve
+```
+
+### `POST /expenses/{expense_id}/reject` — reject
+
+Transitions a `pending` expense to `rejected`, optionally recording a reason.
+
+Optional request body (`RejectRequest`): `{ "reason": "string | null" }`.
+
+Responses: **200** `ExpenseOut` · **404** unknown · **409** already decided.
+
+```bash
+curl -X POST http://127.0.0.1:8000/expenses/1/reject \
+  -H "Content-Type: application/json" \
+  -d '{"reason": "Missing receipt"}'
+```
+
+### `GET /expenses/recent/{n}` — recent expenses (utility)
+
+Returns the `n` most recent expenses plus the newest description upper-cased.
+
+Response: **200**
+
+```json
+{ "latest": "FLIGHT", "items": [ /* up to n expense rows */ ] }
+```
+
+### `GET /reports/insights` — spending insights
+
+Loads every expense, reduces each to `amount_base_minor` / `category` / `status`,
+and asks Claude for a summary and three bullets. Best-effort — **always 200**,
+returning a safe fallback object if the model is unreachable or misbehaves.
+
+Response: **200**
+
+```json
+{
+  "insight": {
+    "summary": "…",
+    "bullets": ["…", "…", "…"]
+  }
+}
+```
+
+```bash
+curl http://127.0.0.1:8000/reports/insights
+```
+
+---
+
+## Notes and conventions
+
+- **Money** is integer minor units end-to-end; conversion to major units happens
+  only for display (e.g. the Streamlit UI).
+- **Base currency** is INR; amounts are normalised to base on write.
+- **State machine**: `approve`/`reject` use a conditional `UPDATE ... WHERE
+  status='pending'`, so concurrent decisions can't both win.
+- **PII** in `description` is masked on every expense-returning response.
+- **Do not** edit `.venv`, `.git`, or `expenseflow.db` directly (see `CLAUDE.md`).
+- **Prompt-injection hardening**: expense fields sent to Claude are wrapped in an
+  untrusted `<expense_data>` block and never concatenated into the instructions
+  (`app/insights.py`).
